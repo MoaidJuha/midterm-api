@@ -9,11 +9,9 @@ from variant import variant, proof
 
 app = Flask(__name__)
 
-# Get Matric from environment or default to yours
-MATRIC = os.environ.get("STUDENT_MATRIC").upper()
+MATRIC = os.environ["STUDENT_MATRIC"].upper()
 V = variant(MATRIC)
 
-# In-memory storage
 devices = {}
 vlans = {}
 tokens = {}
@@ -21,45 +19,51 @@ idem_keys = {}
 token_ttl = 3600
 rate_limits = {}
 
-def reset_state():
-    global devices, vlans, tokens, idem_keys, token_ttl, rate_limits
+def reset_data():
+    global devices, vlans, idem_keys
     devices = {d['name']: d.copy() for d in V['devices']}
     vlans = {v['id']: v.copy() for v in V['vlans']}
-    tokens = {}
     idem_keys = {}
-    token_ttl = 3600
-    rate_limits = {}
 
-reset_state()
+reset_data()
 
 @app.before_request
 def limit_rate():
     ip = request.remote_addr or "unknown"
     now = time.time()
-    if ip not in rate_limits:
-        rate_limits[ip] = []
-    rate_limits[ip] = [t for t in rate_limits[ip] if now - t < 1.0]
-    if len(rate_limits[ip]) >= 10:
+    bucket = rate_limits.setdefault(ip, [])
+    bucket[:] = [t for t in bucket if now - t < 1.0]
+    if len(bucket) >= 10:
         resp = jsonify({"error": "Too Many Requests"})
         resp.status_code = 429
         resp.headers["Retry-After"] = "1"
         return resp
-    rate_limits[ip].append(now)
+    bucket.append(now)
 
 @app.after_request
 def add_headers(response):
     response.headers["X-Student-Id"] = V["student"]
     if response.status_code >= 400 and not response.is_json:
-        response = jsonify({"error": response.status})
-        response.status_code = response.status_code
+        code = response.status_code
+        response = jsonify({"error": "HTTP " + str(code)})
+        response.status_code = code
+        response.headers["X-Student-Id"] = V["student"]
     return response
+
+@app.errorhandler(404)
+def err_404(e):
+    return jsonify({"error": "Not found"}), 404
+
+@app.errorhandler(405)
+def err_405(e):
+    return jsonify({"error": "Method not allowed"}), 405
 
 def require_auth(f):
     def wrapper(*args, **kwargs):
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return jsonify({"error": "Unauthorized"}), 401
-        tok = auth.split(" ")[1]
+        tok = auth.split(" ", 1)[1]
         if tok not in tokens:
             return jsonify({"error": "Unauthorized"}), 401
         if time.time() - tokens[tok] > token_ttl:
@@ -68,7 +72,6 @@ def require_auth(f):
     wrapper.__name__ = f.__name__
     return wrapper
 
-# --- Identity ---
 @app.route('/api/v1/health')
 def health():
     return jsonify({"status": "ok"})
@@ -84,7 +87,6 @@ def proof_endpoint():
         return jsonify({"error": "Missing nonce"}), 400
     return jsonify({"nonce": nonce, "proof": proof(MATRIC, nonce)})
 
-# --- Login ---
 @app.route('/api/v1/auth/login', methods=['POST'])
 def login():
     data = request.get_json(silent=True) or {}
@@ -94,16 +96,18 @@ def login():
         return jsonify({"token": tok, "token_type": "Bearer"})
     return jsonify({"error": "Invalid credentials"}), 401
 
-# --- Devices ---
 @app.route('/api/v1/devices', methods=['GET'])
 def get_devices():
-    limit = int(request.args.get('limit', 10))
-    offset = int(request.args.get('offset', 0))
+    try:
+        limit = int(request.args.get('limit', 10))
+        offset = int(request.args.get('offset', 0))
+    except ValueError:
+        return jsonify({"error": "Invalid pagination"}), 400
     if limit < 1 or limit > 100 or offset < 0:
         return jsonify({"error": "Invalid pagination"}), 400
-    sorted_names = sorted(devices.keys())
-    items = [devices[n] for n in sorted_names[offset:offset+limit]]
-    return jsonify({"items": items, "total": len(devices), "limit": limit, "offset": offset})
+    names = sorted(devices.keys())
+    return jsonify({"items": [devices[n] for n in names[offset:offset+limit]],
+                    "total": len(devices), "limit": limit, "offset": offset})
 
 @app.route('/api/v1/devices/<name>', methods=['GET'])
 def get_device(name):
@@ -121,16 +125,17 @@ def create_device():
             t, status, body = idem_keys[idem]
             if now - t < 600:
                 return jsonify(body), status
-            else:
-                del idem_keys[idem]
+            del idem_keys[idem]
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Body must be JSON"}), 400
     name = data.get("name", "")
     role = data.get("role", "")
     ip = data.get("ip", "")
     model = data.get("model", "")
 
-    if not re.match(r"^[a-z0-9-]{3,32}$", name):
+    if not re.match(r"^[a-z0-9-]{3,32}$", str(name)):
         return jsonify({"error": "Invalid name"}), 422
     if role not in ["core", "distribution", "access", "edge", "wireless"]:
         return jsonify({"error": "Invalid role"}), 422
@@ -141,24 +146,23 @@ def create_device():
     if name in devices:
         return jsonify({"error": "Name exists"}), 409
 
-    new_dev = {"name": name, "role": role, "ip": ip}
+    dev = {"name": name, "role": role, "ip": ip}
     if model:
-        new_dev["model"] = model
-    devices[name] = new_dev
+        dev["model"] = model
+    devices[name] = dev
 
-    resp = jsonify(new_dev)
-    resp.status_code = 201
     if idem:
-        idem_keys[idem] = (now, 201, new_dev)
-    return resp
+        idem_keys[idem] = (now, 201, dev)
+    return jsonify(dev), 201
 
 @app.route('/api/v1/devices/<name>', methods=['PATCH'])
 @require_auth
 def update_device(name):
     if name not in devices:
         return jsonify({"error": "Not found"}), 404
-    data = request.get_json(silent=True) or {}
-    dev = devices[name]
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Body must be JSON"}), 400
     if "role" in data and data["role"] not in ["core", "distribution", "access", "edge", "wireless"]:
         return jsonify({"error": "Invalid role"}), 422
     if "ip" in data:
@@ -166,11 +170,10 @@ def update_device(name):
             ipaddress.IPv4Address(data["ip"])
         except Exception:
             return jsonify({"error": "Invalid IP"}), 422
-    for k in ["role", "ip", "model"]:
+    for k in ("role", "ip", "model"):
         if k in data:
-            dev[k] = data[k]
-    devices[name] = dev
-    return jsonify(dev)
+            devices[name][k] = data[k]
+    return jsonify(devices[name])
 
 @app.route('/api/v1/devices/<name>', methods=['DELETE'])
 @require_auth
@@ -180,21 +183,25 @@ def delete_device(name):
     del devices[name]
     return "", 204
 
-# --- VLANs ---
 @app.route('/api/v1/vlans', methods=['GET'])
 def get_vlans():
-    limit = int(request.args.get('limit', 10))
-    offset = int(request.args.get('offset', 0))
+    try:
+        limit = int(request.args.get('limit', 10))
+        offset = int(request.args.get('offset', 0))
+    except ValueError:
+        return jsonify({"error": "Invalid pagination"}), 400
     if limit < 1 or limit > 100 or offset < 0:
         return jsonify({"error": "Invalid pagination"}), 400
-    sorted_ids = sorted(vlans.keys())
-    items = [vlans[i] for i in sorted_ids[offset:offset+limit]]
-    return jsonify({"items": items, "total": len(vlans), "limit": limit, "offset": offset})
+    ids = sorted(vlans.keys())
+    return jsonify({"items": [vlans[i] for i in ids[offset:offset+limit]],
+                    "total": len(vlans), "limit": limit, "offset": offset})
 
 @app.route('/api/v1/vlans', methods=['POST'])
 @require_auth
 def create_vlan():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Body must be JSON"}), 400
     vid = data.get("id")
     name = data.get("name")
     if not isinstance(vid, int) or not name:
@@ -204,25 +211,23 @@ def create_vlan():
         return jsonify({"error": "ID out of range"}), 422
     if vid in vlans:
         return jsonify({"error": "ID exists"}), 409
-    vlan = {"id": vid, "name": name}
-    vlans[vid] = vlan
-    return jsonify(vlan), 201
+    vlans[vid] = {"id": vid, "name": name}
+    return jsonify(vlans[vid]), 201
 
-# --- Lab Management ---
 @app.route('/api/v1/lab/reset', methods=['POST'])
 @require_auth
 def reset_lab():
-    reset_state()
+    reset_data()
     return jsonify({"status": "reset complete"})
 
 @app.route('/api/v1/lab/token-ttl', methods=['POST'])
 @require_auth
 def set_token_ttl():
+    global token_ttl
     data = request.get_json(silent=True) or {}
     sec = data.get("seconds")
     if not isinstance(sec, int) or sec <= 0:
         return jsonify({"error": "Invalid seconds"}), 422
-    global token_ttl
     token_ttl = sec
     return jsonify({"token_ttl": token_ttl})
 
@@ -230,8 +235,19 @@ def set_token_ttl():
 def openapi():
     return jsonify({
         "openapi": "3.0.0",
-        "info": {"title": "WIC2005 API", "version": "1.0"},
-        "paths": {"/api/v1/health": {"get": {"summary": "Health check"}}}
+        "info": {"title": "WIC2005 Midterm API", "version": "1.0.0"},
+        "servers": [{"url": "/api/v1"}],
+        "paths": {
+            "/health": {"get": {"summary": "Health check", "responses": {"200": {"description": "ok"}}}},
+            "/whoami": {"get": {"summary": "Identity", "responses": {"200": {"description": "ok"}}}},
+            "/proof": {"get": {"summary": "Proof", "responses": {"200": {"description": "ok"}}}},
+            "/auth/login": {"post": {"summary": "Login", "responses": {"200": {"description": "ok"}, "401": {"description": "unauthorized"}}}},
+            "/devices": {"get": {"summary": "List devices"}, "post": {"summary": "Create device"}},
+            "/devices/{name}": {"get": {"summary": "Get device"}, "patch": {"summary": "Update device"}, "delete": {"summary": "Delete device"}},
+            "/vlans": {"get": {"summary": "List VLANs"}, "post": {"summary": "Create VLAN"}},
+            "/lab/reset": {"post": {"summary": "Reset lab data"}},
+            "/lab/token-ttl": {"post": {"summary": "Set token TTL"}},
+        },
     })
 
 if __name__ == '__main__':
